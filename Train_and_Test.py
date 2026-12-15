@@ -1,34 +1,40 @@
 """
 Project: Predicting Hit Songs & Virality Using Audio Feature Engineering
-Script Description: Trains and evaluates advanced tree-based ensemble classification models 
-                    (Random Forest, XGBoost) using the engineered Spotify/Billboard dataset.
+Script Description: Trains, tunes, and evaluates Random Forest and XGBoost classifiers
+                    against a majority-class baseline on deduplicated track features
+                    (excluding 'popularity').
 
 Attribution & Methodological Citations:
-- Random Forest architecture follows the ensemble methodology outlined by 
-  Breiman, L. (2001). "Random Forests", Machine Learning, 45(1), 5-32.
-- XGBoost architecture follows the scalable gradient boosting framework by 
-  Chen, T., & Guestrin, C. (2016). "XGBoost: A Scalable Tree Boosting System", 
+- Random Forest: Breiman, L. (2001). "Random Forests", Machine Learning, 45(1), 5-32.
+- XGBoost: Chen, T., & Guestrin, C. (2016). "XGBoost: A Scalable Tree Boosting System",
   Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining.
 """
 
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
+from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 import xgboost as xgb
 
 # ==========================================
-# 1. LOAD DATASET
+# 1. LOAD DATASET & PREPARE FEATURES / TARGET
 # ==========================================
 print("Loading master dataset...")
 df = pd.read_csv("Master_Spotify_Hit_Prediction_Dataset.csv")
 
-# ==========================================
-# 2. PREPARE FEATURES (X) AND TARGET (y)
-# ==========================================
-# Define columns to drop (only drop columns if they actually exist in the dataframe)
+if "track_id" in df.columns:
+    df = df.drop_duplicates(subset=["track_id"], keep="first").copy()
+
 drop_cols = [
     "Unnamed: 0",
     "track_id",
@@ -38,10 +44,10 @@ drop_cols = [
     "track_genre",
     "artwork_url",
     "track_url",
+    "popularity",
     "is_hit",
 ]
 
-# Safely drop only the columns that are present in df
 actual_drop_cols = [col for col in drop_cols if col in df.columns]
 X = df.drop(columns=actual_drop_cols)
 y = df["is_hit"]
@@ -49,91 +55,123 @@ y = df["is_hit"]
 print(f"Features shape: {X.shape}")
 
 # ==========================================
-# 3. TRAIN/TEST SPLIT
+# 2. STRATIFIED TRAIN / TEST SPLIT
 # ==========================================
-# Split data into 80% training and 20% testing sets
-# stratify=y preserves the ratio of hits to non-hits across splits
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.2, random_state=42, stratify=y
 )
 print(f"Training set shape: {X_train.shape}, Test set shape: {X_test.shape}")
 
+pos_weight = (y_train == 0).sum() / (y_train == 1).sum()
+cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
+
 # ==========================================
-# 4. INITIALIZE MODELS (Ensemble Lineup)
+# 3. BASELINE & TUNED MODELS (RF & XGBOOST)
+# ==========================================
+dummy_baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
+
+rf_grid = GridSearchCV(
+    estimator=RandomForestClassifier(random_state=42, n_jobs=-1),
+    param_grid={
+        "n_estimators": [100],
+        "max_depth": [8, 15],
+        "min_samples_leaf": [2, 5],
+        "class_weight": [None, "balanced"],
+    },
+    scoring="f1",
+    cv=cv,
+    n_jobs=-1,
+)
+rf_grid.fit(X_train, y_train)
+best_rf = rf_grid.best_estimator_
+
+xgb_grid = GridSearchCV(
+    estimator=xgb.XGBClassifier(
+        n_estimators=100,
+        learning_rate=0.1,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        eval_metric="logloss",
+        random_state=42,
+        n_jobs=-1,
+    ),
+    param_grid={
+        "max_depth": [4, 6],
+        "min_child_weight": [2, 5],
+        "scale_pos_weight": [1.0, pos_weight],
+    },
+    scoring="f1",
+    cv=cv,
+    n_jobs=-1,
+)
+xgb_grid.fit(X_train, y_train)
+best_xgb = xgb_grid.best_estimator_
+
+print("\nBest Random Forest Params:", rf_grid.best_params_)
+print("Best XGBoost Params:", xgb_grid.best_params_)
+
+# ==========================================
+# 4. EVALUATE & COMPARE
 # ==========================================
 models = {
-    # Advanced Tree Ensembles
-    "Random Forest": RandomForestClassifier(
-        n_estimators=100, random_state=42, class_weight="balanced"
-    ),
-    "XGBoost": xgb.XGBClassifier(
-        n_estimators=150,  # Slightly more trees
-        learning_rate=0.05,  # Slower learning rate for better generalization (down from 0.1)
-        max_depth=5,  # Shallower trees to prevent overfitting on the 69 features
-        subsample=0.8,  # Row subsampling to reduce variance
-        colsample_bytree=0.8,  # Column subsampling to prevent feature dominance
-        random_state=42,
-        eval_metric="logloss",
-        scale_pos_weight=(len(y_train[y_train == 0]) / len(y_train[y_train == 1])),
-    ),
+    "Majority Baseline (Non-Hit)": dummy_baseline,
+    "Random Forest (Tuned)": best_rf,
+    "XGBoost (Tuned)": best_xgb,
 }
 
-# ==========================================
-# 5. TRAIN, EVALUATE, AND COMPARE
-# ==========================================
-trained_models = {}
-
+summary_rows = []
 for name, model in models.items():
-  print(f"\n--- Training {name} ---")
+    y_pred = model.predict(X_test)
+    acc = accuracy_score(y_test, y_pred)
+    prec = precision_score(y_test, y_pred, zero_division=0)
+    rec = recall_score(y_test, y_pred, zero_division=0)
+    f1 = f1_score(y_test, y_pred, zero_division=0)
 
-  # Fit model on training data
-  model.fit(X_train, y_train)
+    print(f"\n--- {name} ---")
+    print(f"Accuracy: {acc * 100:.2f}%")
+    print(classification_report(y_test, y_pred, zero_division=0))
 
-  # Generate predictions on test data
-  y_pred = model.predict(X_test)
+    summary_rows.append([
+        name,
+        f"{acc * 100:.2f}%",
+        f"{prec:.2f}",
+        f"{rec:.2f}",
+        f"{f1:.2f}",
+    ])
 
-  # Calculate performance metrics
-  acc = accuracy_score(y_test, y_pred)
-  print(f"{name} Accuracy: {acc * 100:.2f}%")
-  print("Classification Report:")
-  # zero_division=0 prevents division-by-zero warnings if a class has no predictions
-  print(classification_report(y_test, y_pred, zero_division=0))
-
-  # Store trained model reference for visualization
-  trained_models[name] = model
+summary_df = pd.DataFrame(
+    summary_rows,
+    columns=["Model", "Accuracy", "Hit Precision", "Hit Recall", "Hit F1"],
+)
+print("\n=== SUMMARY TABLE ===")
+print(summary_df.to_string(index=False))
 
 # ==========================================
-# 6. GENERATE PROFESSIONAL VISUALS AUTOMATICALLY
+# 5. GENERATE 300 DPI VISUALS (.PNG)
 # ==========================================
 print("\nGenerating professional visuals...")
 sns.set_theme(style="whitegrid")
 
-# Extract the trained Random Forest model for visualizations
-rf = trained_models["Random Forest"]
-y_pred_rf = rf.predict(X_test)
-
-# --- Visual 1: Feature Importance Bar Chart ---
+# 1. Feature Importances (Tuned Random Forest)
+importances = pd.Series(
+    best_rf.feature_importances_, index=X.columns
+).sort_values(ascending=True)
 plt.figure(figsize=(10, 6))
-importances = pd.Series(rf.feature_importances_, index=X.columns).sort_values(
-    ascending=True
-)
-top_10 = importances.tail(10)
-
-top_10.plot(kind="barh", color="#1DB954")  # Spotify Green accent
+importances.tail(10).plot(kind="barh", color="#1DB954")
 plt.title(
-    "Top 10 Feature Importances in Random Forest Hit Prediction",
+    "Top 10 Audio & Engineered Feature Importances",
     fontsize=14,
     weight="bold",
 )
-plt.xlabel("Mean Decrease in Impurity (Importance Score)", fontsize=12)
+plt.xlabel("Mean Decrease in Impurity", fontsize=12)
 plt.ylabel("Features", fontsize=12)
 plt.tight_layout()
 plt.savefig("feature_importances.png", dpi=300)
 plt.close()
 print("Saved: feature_importances.png")
 
-# --- Visual 2: Confusion Matrix Heatmap ---
-cm = confusion_matrix(y_test, y_pred_rf)
+# 2. Confusion Matrix (Tuned Random Forest)
+cm = confusion_matrix(y_test, best_rf.predict(X_test))
 plt.figure(figsize=(8, 6))
 sns.heatmap(
     cm,
@@ -141,11 +179,11 @@ sns.heatmap(
     fmt="d",
     cmap="Blues",
     cbar=False,
-    xticklabels=["Predicted Non-Hit", "Predicted Hit"],
+    xticklabels=["Pred Non-Hit", "Pred Hit"],
     yticklabels=["Actual Non-Hit", "Actual Hit"],
 )
 plt.title(
-    "Random Forest Confusion Matrix (Hot 100 Classification)",
+    "Random Forest Confusion Matrix",
     fontsize=14,
     weight="bold",
 )
@@ -156,61 +194,32 @@ plt.savefig("confusion_matrix.png", dpi=300)
 plt.close()
 print("Saved: confusion_matrix.png")
 
-print(
-    "\nExecution complete! All metrics evaluated and 300 DPI visuals generated successfully."
-)
-
-
-# ==========================================
-# 7. GENERATE PROFESSIONAL TABLE AS A .PNG VISUAL
-# ==========================================
-print("Generating professional performance table image...")
-
-# Define your summary data
-summary_data = [
-    ["Random Forest", "92.42%", "0.98", "0.54", "0.83"],
-    ["XGBoost", "72.60%", "0.33", "0.67", "0.63"],
-]
-columns = [
-    "Model Architecture",
-    "Accuracy",
-    "Hit Precision",
-    "Hit Recall",
-    "Macro Avg F1",
-]
-
-# Set up the matplotlib figure
-fig, ax = plt.subplots(figsize=(10, 2.5))
+# 3. Summary Table Image
+fig, ax = plt.subplots(figsize=(11, 2.8))
 ax.axis("off")
 ax.axis("tight")
-
-# Create the table
-table = ax.table(
-    cellText=summary_data,
-    colLabels=columns,
+tbl = ax.table(
+    cellText=summary_rows,
+    colLabels=["Model", "Accuracy", "Hit Precision", "Hit Recall", "Hit F1"],
     cellLoc="center",
     loc="center",
 )
-
-# Style the table for a professional look
-table.auto_set_font_size(False)
-table.set_fontsize(11)
-table.scale(1.2, 1.8)
-
-# Color header row (Spotify Green #1DB954 with white text) for branding
-for (row, col), cell in table.get_celld().items():
-  if row == 0:
-    cell.set_facecolor("#1DB954")
-    cell.set_text_props(weight="bold", color="white")
-  else:
-    cell.set_facecolor("#F8F9FA" if row % 2 == 0 else "#FFFFFF")
-
+tbl.auto_set_font_size(False)
+tbl.set_fontsize(10.5)
+tbl.scale(1.15, 1.7)
+for (row_idx, col_idx), cell in tbl.get_celld().items():
+    if row_idx == 0:
+        cell.set_facecolor("#1DB954")
+        cell.set_text_props(weight="bold", color="white")
+    else:
+        cell.set_facecolor("#F8F9FA" if row_idx % 2 == 0 else "#FFFFFF")
 plt.title(
-    "Model Performance Summary Table", fontsize=14, weight="bold", pad=15
+    "Model Performance Summary",
+    fontsize=13,
+    weight="bold",
+    pad=12,
 )
 plt.tight_layout()
-
-# Save as high-res PNG
 plt.savefig("model_performance_table.png", dpi=300, bbox_inches="tight")
 plt.close()
-print("Saved: model_performance_table.png successfully!")
+print("Saved: model_performance_table.png")
